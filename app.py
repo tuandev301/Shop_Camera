@@ -28,15 +28,13 @@ def ensure_initialized() -> None:
             )
             has_all_cols = schema_check and int(schema_check.get("ok", 0)) == 3
             if has_all_cols:
-                prod_cnt = fetch_one("SELECT COUNT(*) AS cnt FROM products")
-                rev_cnt = fetch_one("SELECT COUNT(*) AS cnt FROM product_reviews")
-                if (
-                    prod_cnt
-                    and int(prod_cnt.get("cnt", 0)) >= 900
-                    and rev_cnt
-                    and int(rev_cnt.get("cnt", 0)) >= 10
-                ):
-                    return
+                ready = fetch_one(
+                    "SELECT to_regclass('public.payments') IS NOT NULL "
+                    "AND to_regclass('public.products_available') IS NOT NULL AS ready"
+                )
+                if not ready["ready"]:
+                    init_schema()
+                return
         init_schema()
         seed_database()
 

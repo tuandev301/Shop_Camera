@@ -1,8 +1,11 @@
 """Nghiệp vụ đơn hàng: đặt hàng nguyên tử (FOR UPDATE), máy trạng thái, hoàn kho và kích hoạt bảo hành."""
 
+import calendar
 import uuid
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import Any
+
+from flask import current_app
 
 from shop_camera.db import fetch_all, fetch_one, get_conn
 from shop_camera.services.cart import _calc_shipping_and_deposit, parse_cart_key
@@ -21,6 +24,28 @@ VALID_TRANSITIONS: dict[str, list[str]] = {
 }
 
 
+def allowed_transitions(order):
+    choices = list(VALID_TRANSITIONS.get(order["status"], []))
+    if order.get("payment_status") != "paid" or (order.get("paid_amount") or 0) < order.get(
+        "total_amount", 0
+    ):
+        if order.get("payment_method") == "bank_transfer":
+            return [s for s in choices if s == "Đã huỷ"]
+        if order.get("payment_method") == "deposit_store" and (
+            not order.get("deposit_amount")
+            or (order.get("paid_amount") or 0) < order["deposit_amount"]
+        ):
+            return [s for s in choices if s == "Đã huỷ"]
+        choices = [s for s in choices if s != "Hoàn tất"]
+    return choices
+
+
+def warranty_end(start: date, months: int) -> date:
+    years, month = divmod(start.month - 1 + months, 12)
+    year = start.year + years
+    return date(year, month + 1, min(start.day, calendar.monthrange(year, month + 1)[1]))
+
+
 def _generate_order_code() -> str:
     """Sinh mã đơn hàng duy nhất theo ngày."""
     stamp = datetime.now().strftime("%Y%m%d")
@@ -37,7 +62,7 @@ def _generate_warranty_code(order_item_id: int) -> str:
 
 def create_order(
     *,
-    cart_quantities: dict[int, int],
+    cart_quantities: dict[int | str, int],
     customer_name: str,
     phone: str,
     email: str = "",
@@ -84,7 +109,9 @@ def create_order(
                 cur.execute(
                     """
                     SELECT id, sku, name, price, stock, condition, warranty_months, is_active,
-                           is_contact_only, gifts_json
+                           is_contact_only, gifts_json,
+                           (SELECT v.id FROM product_variants v WHERE v.product_id=products.id
+                            AND v.is_active ORDER BY v.is_default DESC, v.id LIMIT 1) AS default_variant
                     FROM products
                     WHERE id = %s
                     FOR UPDATE
@@ -95,10 +122,14 @@ def create_order(
                 if not product or not product["is_active"]:
                     raise OrderError(f"Sản phẩm #{pid} không tồn tại hoặc đã ngừng kinh doanh.")
                 if product.get("is_contact_only"):
-                    raise OrderError(f"Sản phẩm '{product['name']}' là hàng Liên hệ đặt trước, không đặt mua trực tiếp.")
+                    raise OrderError(
+                        f"Sản phẩm '{product['name']}' là hàng Liên hệ đặt trước, không đặt mua trực tiếp."
+                    )
 
                 unit_price = int(product["price"])
                 variant_label = ""
+                if vid is None and product.get("default_variant"):
+                    vid = product["default_variant"]
                 if vid is not None:
                     cur.execute(
                         """
@@ -115,10 +146,14 @@ def create_order(
                         raise OrderError(
                             f"Phiên bản '{variant['variant_label']}' chỉ còn {variant['stock']} chiếc."
                         )
-                    cur.execute("UPDATE product_variants SET stock = stock - %s WHERE id = %s", (qty, vid))
+                    cur.execute(
+                        "UPDATE product_variants SET stock = stock - %s WHERE id = %s", (qty, vid)
+                    )
                     unit_price = int(variant["price"])
                     variant_label = variant["variant_label"]
-                elif int(product["stock"]) < qty:
+                if unit_price <= 0:
+                    raise OrderError("Sản phẩm chưa có giá bán.")
+                if int(product["stock"]) < qty:
                     raise OrderError(
                         f"Sản phẩm '{product['name']}' chỉ còn {product['stock']} trong kho "
                         f"(yêu cầu {qty})."
@@ -126,7 +161,7 @@ def create_order(
 
                 # Trừ tồn kho tổng (an toàn với cả trường hợp dùng variant)
                 cur.execute(
-                    "UPDATE products SET stock = GREATEST(0, stock - %s) WHERE id = %s",
+                    "UPDATE products SET stock = stock - %s WHERE id = %s",
                     (qty, pid),
                 )
 
@@ -144,43 +179,29 @@ def create_order(
                 )
                 available_units = list(cur.fetchall())
 
-                if available_units:
-                    if len(available_units) < qty and product["condition"] == "used":
-                        raise OrderError(
-                            f"Máy cũ '{product['name']}' không đủ Serial khả dụng trong kho."
-                        )
+                if product["condition"] == "used" and len(available_units) < qty:
+                    raise OrderError(
+                        f"Máy cũ '{product['name']}' không đủ Serial khả dụng trong kho."
+                    )
 
-                    for idx in range(qty):
-                        unit = available_units[idx] if idx < len(available_units) else None
-                        if unit is not None:
-                            cur.execute(
-                                "UPDATE product_units SET status = 'reserved' WHERE id = %s",
-                                (unit["id"],),
-                            )
-                        prepared_lines.append(
-                            {
-                                "product_id": pid,
-                                "variant_id": vid,
-                                "variant_label": variant_label,
-                                "unit_id": unit["id"] if unit else None,
-                                "name": product["name"],
-                                "serial": unit["serial_number"] if unit else "",
-                                "unit_price": unit_price,
-                                "quantity": 1,
-                                "warranty_months": int(product["warranty_months"]),
-                            }
+                # One physical device per line for independent serial assignment and warranty.
+                for idx in range(qty):
+                    unit = available_units[idx] if idx < len(available_units) else None
+                    if unit is not None:
+                        cur.execute(
+                            "UPDATE product_units SET status = 'reserved' WHERE id = %s",
+                            (unit["id"],),
                         )
-                else:
                     prepared_lines.append(
                         {
                             "product_id": pid,
                             "variant_id": vid,
                             "variant_label": variant_label,
-                            "unit_id": None,
+                            "unit_id": unit["id"] if unit else None,
                             "name": product["name"],
-                            "serial": "",
+                            "serial": unit["serial_number"] if unit else "",
                             "unit_price": unit_price,
-                            "quantity": qty,
+                            "quantity": 1,
                             "warranty_months": int(product["warranty_months"]),
                         }
                     )
@@ -198,8 +219,8 @@ def create_order(
                     order_code, customer_id, customer_name, phone, email, delivery_method,
                     shipping_address, shipping_province, shipping_ward, shipping_street,
                     payment_method, subtotal, shipping_fee,
-                    deposit_amount, total_amount, note, status
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'Chờ xác nhận')
+                    deposit_amount, total_amount, note, status, hold_until
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'Chờ xác nhận', NOW() + %s * INTERVAL '1 minute')
                 RETURNING *
                 """,
                 (
@@ -219,6 +240,7 @@ def create_order(
                     deposit_amount,
                     total_amount,
                     note.strip(),
+                    current_app.config["ORDER_HOLD_MINUTES"] if payment_method != "cod" else None,
                 ),
             )
             order = cur.fetchone()
@@ -259,7 +281,9 @@ def create_order(
             return dict(order)
 
 
-def get_order_detail(order_id: int | None = None, order_code: str | None = None) -> dict[str, Any] | None:
+def get_order_detail(
+    order_id: int | None = None, order_code: str | None = None
+) -> dict[str, Any] | None:
     """Lấy thông tin đơn hàng kèm danh sách sản phẩm và timeline lịch sử trạng thái."""
     if order_id is not None:
         order = fetch_one("SELECT * FROM orders WHERE id = %s", (order_id,))
@@ -305,7 +329,7 @@ def get_order_detail(order_id: int | None = None, order_code: str | None = None)
         "items": items,
         "history": history,
         "warranties": warranties,
-        "allowed_next": VALID_TRANSITIONS.get(order["status"], []),
+        "allowed_next": allowed_transitions(order),
     }
 
 
@@ -406,7 +430,9 @@ def is_order_owner_verified(
     order_code = str(order.get("order_code") or "").strip()
     order_phone = str(order.get("phone") or "").strip()
     if customer_user:
-        if order.get("customer_id") is not None and order.get("customer_id") == customer_user.get("id"):
+        if order.get("customer_id") is not None and order.get("customer_id") == customer_user.get(
+            "id"
+        ):
             return True
         if order_phone and order_phone == str(customer_user.get("phone") or "").strip():
             return True
@@ -461,9 +487,15 @@ def switch_unpaid_order_payment_method(
             if not order:
                 raise OrderError(f"Không tìm thấy đơn hàng {order_code}.")
             if order["status"] != "Chờ xác nhận":
-                raise OrderError("Chỉ đổi được phương thức thanh toán khi đơn còn ở trạng thái 'Chờ xác nhận'.")
+                raise OrderError(
+                    "Chỉ đổi được phương thức thanh toán khi đơn còn ở trạng thái 'Chờ xác nhận'."
+                )
             if (order.get("payment_status") or "unpaid") != "unpaid":
                 raise OrderError("Đơn hàng đã phát sinh thanh toán, không thể đổi phương thức.")
+            if order.get("hold_until") and order["hold_until"] <= datetime.now(
+                order["hold_until"].tzinfo
+            ):
+                raise OrderError("Đơn đã hết hạn giữ hàng.")
             if order.get("payment_method") == "deposit_store":
                 raise OrderError("Đơn đặt cọc giữ máy tại quầy không thể chuyển sang COD miễn cọc.")
 
@@ -474,7 +506,9 @@ def switch_unpaid_order_payment_method(
                 or (clean_phone and clean_phone == str(order.get("phone") or "").strip())
             )
             if not owner_match:
-                raise OrderError("Vui lòng nhập đúng số điện thoại đặt hàng để đổi phương thức thanh toán.")
+                raise OrderError(
+                    "Vui lòng nhập đúng số điện thoại đặt hàng để đổi phương thức thanh toán."
+                )
 
             if order.get("payment_method") == target_method:
                 return dict(order)
@@ -482,11 +516,16 @@ def switch_unpaid_order_payment_method(
             cur.execute(
                 """
                 UPDATE orders
-                SET payment_method = %s, deposit_amount = 0, updated_at = NOW()
+                SET payment_method = %s, deposit_amount = 0, updated_at = NOW(),
+                    hold_until = NOW() + %s * INTERVAL '1 minute'
                 WHERE id = %s
                 RETURNING *
                 """,
-                (target_method, order["id"]),
+                (
+                    target_method,
+                    current_app.config["ORDER_HOLD_MINUTES"] if target_method != "cod" else None,
+                    order["id"],
+                ),
             )
             updated = cur.fetchone()
             label = (
@@ -516,9 +555,7 @@ def list_orders(
     per_page: int = 10,
 ) -> dict[str, Any]:
     """Liệt kê đơn hàng có thống kê theo trạng thái, tìm kiếm và phân trang."""
-    group_rows = fetch_all(
-        "SELECT status, COUNT(*) AS cnt FROM orders GROUP BY status"
-    )
+    group_rows = fetch_all("SELECT status, COUNT(*) AS cnt FROM orders GROUP BY status")
     status_counts = {r["status"]: int(r["cnt"]) for r in group_rows}
     total_all = sum(status_counts.values())
 
@@ -591,104 +628,150 @@ def transition_order_status(
             if not order:
                 raise OrderError(f"Không tìm thấy đơn hàng #{order_id}.")
 
-            current_status = order["status"]
-            allowed = VALID_TRANSITIONS.get(current_status, [])
-            if new_status not in allowed:
-                raise OrderError(
-                    f"Không thể chuyển từ '{current_status}' sang '{new_status}'."
-                )
+            return _transition(cur, order, new_status, note, changed_by)
 
+
+def expire_unpaid_orders(limit=100):
+    """Release overdue reservations in the same transaction as the status change."""
+    with get_conn() as conn:
+        with conn.cursor() as cur:
             cur.execute(
-                "SELECT * FROM order_items WHERE order_id = %s ORDER BY id ASC",
-                (order_id,),
+                """
+                SELECT * FROM orders WHERE hold_until <= NOW() AND status = 'Chờ xác nhận'
+                AND payment_status = 'unpaid' AND paid_amount = 0
+                AND payment_method IN ('deposit_store', 'bank_transfer')
+                ORDER BY hold_until LIMIT %s FOR UPDATE SKIP LOCKED
+            """,
+                (limit,),
             )
-            items = list(cur.fetchall())
+            expired = list(cur.fetchall())
+            for order in expired:
+                _transition(cur, order, "Đã huỷ", "Hết thời gian chờ thanh toán", "system")
+            return len(expired)
 
-            if new_status == "Đã huỷ":
-                for item in items:
-                    cur.execute(
-                        "UPDATE products SET stock = stock + %s WHERE id = %s",
-                        (item["quantity"], item["product_id"]),
-                    )
-                    if item.get("variant_id"):
-                        cur.execute(
-                            "UPDATE product_variants SET stock = stock + %s WHERE id = %s",
-                            (item["quantity"], item["variant_id"]),
-                        )
-                    if item["unit_id"]:
-                        cur.execute(
-                            "UPDATE product_units SET status = 'available' WHERE id = %s",
-                            (item["unit_id"],),
-                        )
+
+def _individual_items(cur, items):
+    """Split legacy multi-device lines only when fulfilling the order."""
+    for item in items:
+        yield item
+        if item["quantity"] <= 1 or not item["warranty_months"]:
+            continue
+        cur.execute("UPDATE order_items SET quantity=1 WHERE id=%s", (item["id"],))
+        cur.execute(
+            """
+            INSERT INTO order_items (order_id,product_id,variant_id,product_name_snapshot,
+                variant_label_snapshot,gifts_snapshot,serial_snapshot,unit_price,quantity,warranty_months)
+            SELECT order_id,product_id,variant_id,product_name_snapshot,variant_label_snapshot,
+                gifts_snapshot,concat('LEGACY-',id,'-',n),unit_price,1,warranty_months
+            FROM order_items CROSS JOIN generate_series(2,%s) n WHERE id=%s RETURNING *
+        """,
+            (item["quantity"], item["id"]),
+        )
+        yield from cur.fetchall()
+
+
+def _transition(cur, order, new_status, note, changed_by):
+    order_id = order["id"]
+    current_status = order["status"]
+    if changed_by == "customer" and (current_status != "Chờ xác nhận" or order.get("paid_amount")):
+        raise OrderError("Đơn đã xử lý hoặc đã nhận tiền, vui lòng liên hệ cửa hàng.")
+    allowed = allowed_transitions(order)
+    if new_status in VALID_TRANSITIONS.get(current_status, []) and new_status not in allowed:
+        raise OrderError("Chưa thu đủ tiền cho bước xử lý này.")
+    if new_status not in allowed:
+        raise OrderError(f"Không thể chuyển từ '{current_status}' sang '{new_status}'.")
+
+    cur.execute(
+        "SELECT * FROM order_items WHERE order_id = %s ORDER BY id ASC",
+        (order_id,),
+    )
+    items = list(cur.fetchall())
+
+    if new_status == "Đã huỷ":
+        for item in sorted(items, key=lambda row: str(row["product_id"])):
+            cur.execute(
+                "UPDATE products SET stock = stock + %s WHERE id = %s",
+                (item["quantity"], item["product_id"]),
+            )
+            if item.get("variant_id"):
                 cur.execute(
-                    "UPDATE warranties SET status = 'void' WHERE order_id = %s",
-                    (order_id,),
+                    "UPDATE product_variants SET stock = stock + %s WHERE id = %s",
+                    (item["quantity"], item["variant_id"]),
+                )
+            if item["unit_id"]:
+                cur.execute(
+                    "UPDATE product_units SET status = 'available' WHERE id = %s",
+                    (item["unit_id"],),
+                )
+        cur.execute(
+            "UPDATE warranties SET status = 'void' WHERE order_id = %s",
+            (order_id,),
+        )
+
+    elif new_status == "Hoàn tất":
+        today = date.today()
+        for item in _individual_items(cur, items):
+            if item["unit_id"]:
+                cur.execute(
+                    "UPDATE product_units SET status = 'sold' WHERE id = %s",
+                    (item["unit_id"],),
                 )
 
-            elif new_status == "Hoàn tất":
-                today = date.today()
-                for item in items:
-                    if item["unit_id"]:
-                        cur.execute(
-                            "UPDATE product_units SET status = 'sold' WHERE id = %s",
-                            (item["unit_id"],),
-                        )
+            # Tự động kích hoạt phiếu bảo hành nếu sản phẩm có hạn bảo hành > 0
+            if int(item["warranty_months"]) > 0:
+                cur.execute(
+                    "SELECT id FROM warranties WHERE order_item_id = %s",
+                    (item["id"],),
+                )
+                if cur.fetchone() is None:
+                    end_date = warranty_end(today, int(item["warranty_months"]))
+                    cur.execute(
+                        """
+                        INSERT INTO warranties (
+                            warranty_code, order_id, order_item_id, product_id,
+                            serial_number, customer_name, customer_phone,
+                            start_date, end_date, status, note
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'active', %s)
+                        """,
+                        (
+                            _generate_warranty_code(item["id"]),
+                            order_id,
+                            item["id"],
+                            item["product_id"],
+                            item["serial_snapshot"] or f"SN-{item['product_id']}-{order_id}",
+                            order["customer_name"],
+                            order["phone"],
+                            today,
+                            end_date,
+                            f"Bảo hành {item['warranty_months']} tháng",
+                        ),
+                    )
 
-                    # Tự động kích hoạt phiếu bảo hành nếu sản phẩm có hạn bảo hành > 0
-                    if int(item["warranty_months"]) > 0:
-                        cur.execute(
-                            "SELECT id FROM warranties WHERE order_item_id = %s",
-                            (item["id"],),
-                        )
-                        if cur.fetchone() is None:
-                            end_date = today + timedelta(days=int(item["warranty_months"]) * 30)
-                            cur.execute(
-                                """
-                                INSERT INTO warranties (
-                                    warranty_code, order_id, order_item_id, product_id,
-                                    serial_number, customer_name, customer_phone,
-                                    start_date, end_date, status, note
-                                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'active', %s)
-                                """,
-                                (
-                                    _generate_warranty_code(item["id"]),
-                                    order_id,
-                                    item["id"],
-                                    item["product_id"],
-                                    item["serial_snapshot"] or f"SN-{item['product_id']}-{order_id}",
-                                    order["customer_name"],
-                                    order["phone"],
-                                    today,
-                                    end_date,
-                                    f"Bảo hành {item['warranty_months']} tháng",
-                                ),
-                            )
+    cur.execute(
+        """
+        UPDATE orders
+        SET status = %s, updated_at = NOW(), hold_until = NULL
+        WHERE id = %s
+        RETURNING *
+        """,
+        (new_status, order_id),
+    )
+    updated = cur.fetchone()
 
-            cur.execute(
-                """
-                UPDATE orders
-                SET status = %s, updated_at = NOW()
-                WHERE id = %s
-                RETURNING *
-                """,
-                (new_status, order_id),
-            )
-            updated = cur.fetchone()
+    cur.execute(
+        """
+        INSERT INTO order_status_history (order_id, status, note, changed_by)
+        VALUES (%s, %s, %s, %s)
+        """,
+        (
+            order_id,
+            new_status,
+            note.strip() or f"Chuyển trạng thái sang '{new_status}'",
+            changed_by,
+        ),
+    )
 
-            cur.execute(
-                """
-                INSERT INTO order_status_history (order_id, status, note, changed_by)
-                VALUES (%s, %s, %s, %s)
-                """,
-                (
-                    order_id,
-                    new_status,
-                    note.strip() or f"Chuyển trạng thái sang '{new_status}'",
-                    changed_by,
-                ),
-            )
-
-            return dict(updated)
+    return dict(updated)
 
 
 def assign_order_item_serial(
@@ -705,11 +788,31 @@ def assign_order_item_serial(
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id FROM order_items WHERE id = %s AND order_id = %s",
+                """SELECT oi.id, oi.unit_id, oi.serial_snapshot FROM order_items oi
+                   JOIN orders o ON o.id=oi.order_id
+                   WHERE oi.id = %s AND oi.order_id = %s AND o.status <> 'Đã huỷ'
+                   FOR UPDATE OF o, oi""",
                 (item_id, order_id),
             )
-            if cur.fetchone() is None:
+            item = cur.fetchone()
+            if not item:
                 raise OrderError("Không tìm thấy sản phẩm trong đơn hàng.")
+            if item.get("unit_id") and item["serial_snapshot"].upper() != sn:
+                raise OrderError("Serial đã liên kết với thiết bị trong kho, không thể ghi đè.")
+            if not item.get("unit_id"):
+                cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (sn,))
+                cur.execute(
+                    """
+                    SELECT 1 FROM order_items i JOIN orders o ON o.id=i.order_id
+                    WHERE i.id<>%s AND upper(i.serial_snapshot)=%s AND o.status<>'Đã huỷ'
+                    UNION ALL SELECT 1 FROM product_units WHERE upper(serial_number)=%s LIMIT 1
+                """,
+                    (item_id, sn, sn),
+                )
+                if cur.fetchone():
+                    raise OrderError("Serial đã được dùng cho thiết bị khác.")
+            if len(sn) > 80:
+                raise OrderError("Serial tối đa 80 ký tự.")
 
             cur.execute(
                 "UPDATE order_items SET serial_snapshot = %s WHERE id = %s",

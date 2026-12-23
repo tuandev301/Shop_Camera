@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import re
+import uuid
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import urlencode
@@ -54,15 +55,18 @@ def sign_sepay_fields(fields: dict[str, str], secret_key: str) -> str:
 def payable_amount_for_order(order: dict[str, Any]) -> int:
     """Số tiền cần thanh toán online (cọc 10% hoặc toàn bộ đơn chuyển khoản)."""
     method = str(order.get("payment_method") or "cod")
+    paid = int(order.get("paid_amount") or 0)
+    total = int(order.get("total_amount") or 0)
     if method == "deposit_store":
-        dep = int(order.get("deposit_amount") or 0)
-        return dep if dep > 0 else int(order.get("total_amount") or 0)
+        return max(0, int(order.get("deposit_amount") or total) - paid)
     if method == "bank_transfer":
-        return int(order.get("total_amount") or 0)
+        return max(0, total - paid)
     return 0
 
 
-def build_sepay_payment_context(order: dict[str, Any], request_base_url: str = "") -> dict[str, Any]:
+def build_sepay_payment_context(
+    order: dict[str, Any], request_base_url: str = ""
+) -> dict[str, Any]:
     """Chuẩn bị payload thanh toán SePay (form ký HMAC + VietQR nếu có cấu hình)."""
     cfg = current_app.config
     env = str(cfg.get("SEPAY_ENV") or "sandbox").lower()
@@ -121,7 +125,7 @@ def _extract_ipn_secret(auth_header: str) -> str:
     raw = (auth_header or "").strip()
     for scheme in ("Bearer ", "Apikey ", "Token "):
         if raw.lower().startswith(scheme.lower()):
-            return raw[len(scheme):].strip()
+            return raw[len(scheme) :].strip()
     return raw
 
 
@@ -142,7 +146,9 @@ def process_sepay_ipn(auth_header: str, payload: dict[str, Any] | None) -> str:
         raise SepayError("SePay IPN chưa được cấu hình.", 503)
 
     provided_key = _extract_ipn_secret(auth_header)
-    if not provided_key or not hmac.compare_digest(provided_key.encode("utf-8"), expected_key.encode("utf-8")):
+    if not provided_key or not hmac.compare_digest(
+        provided_key.encode("utf-8"), expected_key.encode("utf-8")
+    ):
         raise SepayError("IPN secret key không hợp lệ.", 401)
 
     if not isinstance(payload, dict):
@@ -177,7 +183,7 @@ def process_sepay_ipn(auth_header: str, payload: dict[str, Any] | None) -> str:
     if paid_dec is None:
         raise SepayError("Số tiền IPN không hợp lệ.", 400)
 
-    tx_ref = str(transaction.get("transaction_id") or transaction.get("id") or invoice)[:120]
+    tx_ref = str(transaction.get("transaction_id") or transaction.get("id") or invoice).strip()
 
     with get_conn() as conn:
         with conn.cursor() as cur:
@@ -190,41 +196,57 @@ def process_sepay_ipn(auth_header: str, payload: dict[str, Any] | None) -> str:
             if order.get("payment_status") == "paid":
                 return "DUPLICATE"
 
-            expected_payable = payable_amount_for_order(order)
-            full_total = int(order["total_amount"])
-            if paid_dec != Decimal(expected_payable) and paid_dec != Decimal(full_total):
+            expected = payable_amount_for_order(order)
+            remaining = order["total_amount"] - (order.get("paid_amount") or 0)
+            if order.get("payment_ref") == tx_ref:
+                return "DUPLICATE"
+            if expected <= 0 or paid_dec not in (Decimal(expected), Decimal(remaining)):
                 raise SepayError("Số tiền thanh toán không khớp với giá trị đơn hàng.", 409)
-
-            paid_int = int(paid_dec)
-            new_pay_status = "paid" if paid_int >= full_total else "partial"
-            new_order_status = "Đã giữ máy" if order["status"] == "Chờ xác nhận" else order["status"]
-
-            cur.execute(
-                """
-                UPDATE orders
-                SET payment_status = %s,
-                    payment_environment = %s,
-                    payment_ref = %s,
-                    paid_amount = %s,
-                    paid_at = NOW(),
-                    status = %s,
-                    updated_at = NOW()
-                WHERE id = %s
-                """,
-                (new_pay_status, env, tx_ref, paid_int, new_order_status, order_id),
-            )
-            cur.execute(
-                """
-                INSERT INTO order_status_history (order_id, status, note, changed_by)
-                VALUES (%s, %s, %s, 'sepay_ipn')
-                """,
-                (
-                    order_id,
-                    new_order_status,
-                    f"SePay IPN xác nhận nhận {paid_int:,} đ (Mã GD: {tx_ref})",
-                ),
-            )
+            if not _receive(cur, order, int(paid_dec), env, tx_ref, "sepay_ipn"):
+                return "DUPLICATE"
     return "PAID"
+
+
+def _receive(cur, order, amount, source, reference, actor):
+    """Caller holds the order lock. Balance, receipt and history commit together."""
+    paid = (order.get("paid_amount") or 0) + amount
+    if amount <= 0 or paid > order["total_amount"] or order.get("payment_status") == "paid":
+        raise SepayError("Số tiền phải dương và không vượt quá số dư cần thu.", 409)
+    if not reference or len(reference) > 120:
+        raise SepayError("Mã giao dịch phải có từ 1 đến 120 ký tự.", 400)
+    cur.execute(
+        """
+        INSERT INTO payments (order_id, source, reference, amount)
+        VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id
+    """,
+        (order["id"], source, reference, amount),
+    )
+    if not cur.fetchone():
+        return None
+    status = order["status"]
+    complete = paid == order["total_amount"]
+    if status == "Chờ xác nhận" and (
+        complete
+        or (order.get("payment_method") == "deposit_store" and paid >= order["deposit_amount"])
+    ):
+        status = "Đã giữ máy"
+    cur.execute(
+        """
+        UPDATE orders SET payment_status=%s, payment_environment=%s, payment_ref=%s,
+        paid_amount=%s, paid_at=NOW(), status=%s, updated_at=NOW(), hold_until=NULL
+        WHERE id=%s RETURNING *
+    """,
+        ("paid" if complete else "partial", source, reference, paid, status, order["id"]),
+    )
+    updated = cur.fetchone()
+    cur.execute(
+        """
+        INSERT INTO order_status_history (order_id, status, note, changed_by)
+        VALUES (%s,%s,%s,%s)
+    """,
+        (order["id"], status, f"Đã thu {amount:,} đ ({reference}). Tổng đã thu {paid:,} đ", actor),
+    )
+    return dict(updated)
 
 
 def confirm_order_payment_manual(
@@ -244,38 +266,14 @@ def confirm_order_payment_manual(
             if order["status"] == "Đã huỷ":
                 raise SepayError("Không thể xác nhận thanh toán cho đơn đã hủy.", 400)
 
-            expected = payable_amount_for_order(order) or int(order["total_amount"])
-            amount = int(paid_amount) if paid_amount is not None and paid_amount > 0 else expected
-            full_total = int(order["total_amount"])
-            new_pay_status = "paid" if amount >= full_total else "partial"
-            new_order_status = "Đã giữ máy" if order["status"] == "Chờ xác nhận" else order["status"]
-            ref_clean = (payment_ref or "").strip() or f"ADMIN-{order['order_code']}"
-
-            cur.execute(
-                """
-                UPDATE orders
-                SET payment_status = %s,
-                    payment_ref = %s,
-                    paid_amount = %s,
-                    paid_at = NOW(),
-                    status = %s,
-                    updated_at = NOW()
-                WHERE id = %s
-                RETURNING *
-                """,
-                (new_pay_status, ref_clean, amount, new_order_status, order_id),
+            remaining = order["total_amount"] - (order.get("paid_amount") or 0)
+            amount = (
+                paid_amount
+                if paid_amount is not None
+                else (payable_amount_for_order(order) or remaining)
             )
-            updated = cur.fetchone()
-            cur.execute(
-                """
-                INSERT INTO order_status_history (order_id, status, note, changed_by)
-                VALUES (%s, %s, %s, %s)
-                """,
-                (
-                    order_id,
-                    new_order_status,
-                    f"Xác nhận đã nhận {amount:,} đ ({ref_clean})",
-                    changed_by,
-                ),
-            )
-            return dict(updated)
+            reference = payment_ref.strip() or f"ADMIN-{uuid.uuid4().hex}"
+            updated = _receive(cur, order, amount, "manual", reference, changed_by)
+            if not updated:
+                raise SepayError("Mã giao dịch đã được ghi nhận.", 409)
+            return updated

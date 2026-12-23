@@ -89,7 +89,14 @@ ALTER TABLE products ADD COLUMN IF NOT EXISTS test_days INTEGER NOT NULL DEFAULT
 ALTER TABLE products ADD COLUMN IF NOT EXISTS highlights_json JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE products ADD COLUMN IF NOT EXISTS gifts_json JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE products ADD COLUMN IF NOT EXISTS video_url TEXT NOT NULL DEFAULT '';
-ALTER TABLE products ALTER COLUMN image_filename TYPE VARCHAR(500);
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.columns
+        WHERE table_schema=current_schema() AND table_name='products'
+          AND column_name='image_filename' AND character_maximum_length < 500) THEN
+        ALTER TABLE products ALTER COLUMN image_filename TYPE VARCHAR(500);
+    END IF;
+END $$;
 ALTER TABLE products DROP CONSTRAINT IF EXISTS products_price_check;
 ALTER TABLE products ADD CONSTRAINT products_price_check CHECK (price >= 0);
 ALTER TABLE products DROP CONSTRAINT IF EXISTS products_product_type_check;
@@ -283,3 +290,32 @@ CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders (customer_id, created_a
 
 CREATE INDEX IF NOT EXISTS idx_service_tickets_lookup
     ON warranty_service_tickets (serial_number, customer_phone, status);
+
+-- Existing orders have no deadline. Never expire reservations retroactively.
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS hold_until TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_order_expiry ON orders(hold_until)
+    WHERE status = 'Chờ xác nhận' AND payment_status = 'unpaid' AND hold_until IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS payments (
+    id BIGSERIAL PRIMARY KEY,
+    order_id INTEGER NOT NULL REFERENCES orders(id),
+    source VARCHAR(20) NOT NULL,
+    reference VARCHAR(120) NOT NULL,
+    amount INTEGER NOT NULL CHECK (amount > 0),
+    received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (source, reference),
+    UNIQUE (order_id, reference)
+);
+CREATE INDEX IF NOT EXISTS idx_payments_order ON payments(order_id);
+
+-- Each variant is capped by shared stock. Used devices also require an available unit.
+CREATE OR REPLACE VIEW products_available AS
+SELECT p.*, LEAST(
+    p.stock,
+    COALESCE((SELECT SUM(v.stock) FROM product_variants v
+              WHERE v.product_id=p.id AND v.is_active), p.stock),
+    CASE WHEN p.condition='used' THEN
+        (SELECT COUNT(*) FROM product_units u WHERE u.product_id=p.id AND u.status='available')
+        ELSE p.stock END
+)::integer AS sellable_stock
+FROM products p;

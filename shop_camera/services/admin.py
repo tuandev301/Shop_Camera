@@ -315,12 +315,22 @@ def add_product_variant(
 
     row = execute_sql(
         """
-        INSERT INTO product_variants (product_id, sku, variant_label, mount_code, price, stock)
-        VALUES (%s, %s, %s, %s, %s, %s)
-        RETURNING id
+        WITH locked AS (
+            SELECT id FROM products WHERE id=%s FOR UPDATE
+        ), added AS (
+            INSERT INTO product_variants (product_id, sku, variant_label, mount_code, price, stock)
+            SELECT id, %s, %s, %s, %s, %s FROM locked
+            RETURNING id, product_id, stock
+        )
+        UPDATE products p SET stock = CASE WHEN EXISTS (
+            SELECT 1 FROM product_variants v WHERE v.product_id=p.id AND v.is_active
+        ) THEN p.stock + added.stock ELSE added.stock END
+        FROM added WHERE p.id=added.product_id RETURNING added.id
         """,
         (product_id, clean_sku, variant_label.strip(), mount_code.strip(), max(0, int(price)), max(0, int(stock))),
     )
+    if not row:
+        raise AdminBusinessError("Không tìm thấy sản phẩm.")
     return int(row["id"])
 
 
@@ -370,6 +380,10 @@ def add_product_unit(
             )
             uid = cur.fetchone()["id"]
             cur.execute("UPDATE products SET stock = stock + 1 WHERE id = %s", (product_id,))
+            cur.execute("""
+                UPDATE product_variants SET stock=stock+1 WHERE product_id=%s AND is_active
+                AND (SELECT COUNT(*) FROM product_variants WHERE product_id=%s AND is_active)=1
+            """, (product_id,product_id))
             return int(uid)
 
 

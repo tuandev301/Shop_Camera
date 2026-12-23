@@ -10,10 +10,17 @@
         <div class="d-flex justify-content-center align-items-center flex-wrap gap-2 mt-2">
             <span class="sc-badge sc-badge-blue">{{ order.status }}</span>
             {% set pay_status = order.get('payment_status', 'unpaid') %}
+            {% if pay_status == 'partial' and order.status != 'Đã huỷ' %}
+            <div>Còn phải thanh toán {{ (order.total_amount - order.get('paid_amount', 0)) | vnd }}</div>
+            {% endif %}
+            {% if order.get('hold_until') and order.status == 'Chờ xác nhận' %}
+            <div>Giữ hàng đến <time class="hold-deadline" datetime="{{ order.hold_until.isoformat() }}">{{ order.hold_until }}</time></div>
+            <script>document.querySelectorAll('.hold-deadline').forEach(t => t.textContent = new Date(t.dateTime).toLocaleString('vi-VN'))</script>
+            {% endif %}
             {% if pay_status == 'paid' %}
             <span class="sc-badge sc-badge-green"><i class="bi bi-patch-check-fill me-1"></i>Đã thanh toán</span>
             {% elif pay_status == 'partial' %}
-            <span class="sc-badge sc-badge-blue"><i class="bi bi-coin me-1"></i>Đã nhận tiền cọc ({{ order.get('paid_amount', 0) | vnd }})</span>
+            <span class="sc-badge sc-badge-blue"><i class="bi bi-coin me-1"></i>Đã thanh toán một phần ({{ order.get('paid_amount', 0) | vnd }})</span>
             {% else %}
             <span class="sc-badge sc-badge-amber">Chưa thanh toán</span>
             {% endif %}
@@ -106,7 +113,7 @@
         <a href="{{ url_for('shop.warranty_lookup', q=order.order_code) }}" class="btn btn-outline-dark touch-btn px-4">Tra cứu Bảo hành</a>
     </div>
 
-    {% if order.get('payment_method') in ('bank_transfer', 'deposit_store') and order.get('payment_status', 'unpaid') != 'paid' and order.status != 'Đã huỷ' and sepay is defined and sepay %}
+    {% if order.get('payment_method') in ('bank_transfer', 'deposit_store') and order.get('payment_status', 'unpaid') != 'paid' and order.status != 'Đã huỷ' and sepay is defined and sepay and sepay.payable_amount > 0 %}
     <div class="mt-4 pt-4 border-top">
         <div class="border rounded-3 p-3 p-md-4 bg-light">
             <div class="row g-3 align-items-center">
@@ -195,7 +202,7 @@
     </div>
     {% endif %}
 
-    {% if order.status == 'Chờ xác nhận' %}
+    {% if order.status == 'Chờ xác nhận' and pay_status == 'unpaid' %}
     <div class="mt-4 pt-4 border-top">
         <h2 class="h6 fw-bold text-danger mb-2">Khách hàng tự hủy đơn (hoàn trả tồn kho &amp; Serial)</h2>
         <form method="POST" action="{{ url_for('shop.cancel_my_order', order_code=order.order_code) }}" class="row g-2 align-items-center">

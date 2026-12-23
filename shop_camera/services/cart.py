@@ -40,10 +40,8 @@ def _calc_shipping_and_deposit(
 
     grand = subtotal + shipping_fee
     deposit_amount = 0
-    if grand > 0 and (
-        payment_method == "deposit_store" or grand >= current_app.config["DEPOSIT_THRESHOLD"]
-    ):
-        deposit_amount = int(round(grand * current_app.config["DEPOSIT_RATE"]))
+    if grand > 0 and payment_method == "deposit_store":
+        deposit_amount = int(grand * current_app.config["DEPOSIT_RATE"] + 0.5)
 
     return shipping_fee, deposit_amount
 
@@ -121,7 +119,7 @@ def get_cart_details(
     rows = fetch_all(
         """
         SELECT p.*, b.name AS brand_name, c.name AS category_name
-        FROM products p
+        FROM products_available p
         JOIN brands b ON b.id = p.brand_id
         JOIN categories c ON c.id = p.category_id
         WHERE p.id = ANY(%s) AND p.is_active = TRUE
@@ -147,6 +145,7 @@ def get_cart_details(
     subtotal = 0
     total_qty = 0
 
+    remaining = {}
     for norm_key, pid, vid, req_qty in parsed:
         product = row_map.get(pid)
         if not product or product.get("is_contact_only"):
@@ -157,6 +156,7 @@ def get_cart_details(
             continue
 
         avail_stock = int(variant["stock"] if variant else product["stock"])
+        avail_stock = min(avail_stock, remaining.setdefault(pid, int(product.get("sellable_stock", product["stock"]))))
         if avail_stock <= 0:
             continue
 
@@ -165,6 +165,7 @@ def get_cart_details(
         if unit_price <= 0:
             continue
 
+        remaining[pid] -= actual_qty
         line_total = unit_price * actual_qty
         subtotal += line_total
         total_qty += actual_qty

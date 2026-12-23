@@ -29,7 +29,7 @@ class Config:
     # Nghiệp vụ vận chuyển & đặt cọc máy ảnh giá trị cao
     FREE_SHIP_THRESHOLD = 5_000_000
     INSURED_SHIPPING_FEE = 35_000
-    DEPOSIT_THRESHOLD = 15_000_000
+    ORDER_HOLD_MINUTES = max(1, int(os.getenv("ORDER_HOLD_MINUTES", "30")))
     DEPOSIT_RATE = 0.10
 
     # Cấu hình Cổng thanh toán SePay (Sandbox mặc định)

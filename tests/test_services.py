@@ -71,6 +71,7 @@ def test_catalog_search_detail_compatible_and_compare(monkeypatch):
     sample_row = {
         "id": 1,
         "name": "Sony A7 IV",
+        "stock": 2,
         "product_type": "body",
         "mount_type": "Sony E",
         "specs": '{"sensor": "33MP", "iso": "100-51200"}',
@@ -168,7 +169,7 @@ def test_cart_details_pricing_and_stock_clamp(app, monkeypatch):
         assert res["updated_session_cart"] == {"1": 1, "2": 2}
         assert res["subtotal"] == 28_000_000
         assert res["shipping_fee"] == 0
-        assert res["deposit_amount"] == 2_800_000
+        assert res["deposit_amount"] == 0  # COD
         assert res["items"][0]["adjusted"] is True
         assert res["items"][0]["is_max"] is True
 
@@ -323,7 +324,7 @@ def test_transition_order_cancel_and_complete(app, monkeypatch):
 
     cur_complete = _FakeCursor(
         [
-            {"id": 11, "status": "Đang giao", "customer_name": "Bình", "phone": "0988777666"},
+            {"id": 11, "status": "Đang giao", "payment_status":"paid", "customer_name": "Bình", "phone": "0988777666"},
             [{"id": 101, "product_id": 1, "unit_id": 55, "quantity": 1, "warranty_months": 24, "serial_snapshot": "SN-A7M4"}],
             None,
             None,
@@ -563,7 +564,7 @@ def test_assign_order_item_serial_and_rma_service(monkeypatch):
     monkeypatch.setattr(order_svc, "get_conn", fake_conn)
     sn = order_svc.assign_order_item_serial(order_id=10, item_id=5, serial_number="sn-a7m4-99")
     assert sn == "SN-A7M4-99"
-    assert len(cur.executed) == 3
+    assert len(cur.executed) == 5
 
     # Service tickets (RMA)
     with pytest.raises(warranty_svc.ServiceTicketError):
@@ -1001,7 +1002,8 @@ def test_sepay_signing_context_ipn_and_manual_confirm(app, monkeypatch):
                     "total_amount": 5_000_000,
                     "payment_status": "unpaid",
                 },
-                None,
+                {"id":1},
+                {"id":12, "payment_status":"partial"},
                 None,
             ]
         )
@@ -1081,6 +1083,7 @@ def test_sepay_signing_context_ipn_and_manual_confirm(app, monkeypatch):
                     "total_amount": 5_000_000,
                     "payment_status": "unpaid",
                 },
+                {"id":2},
                 {"id": 12, "payment_status": "paid", "paid_amount": 5_000_000},
                 None,
             ]
@@ -1222,13 +1225,26 @@ def test_app_ensure_initialized_runs_migration_when_review_order_id_missing(monk
     app_mod.ensure_initialized()
     assert calls == {"init": 1, "seed": 1}
 
-    # Case 2: all 3 columns + >= 900 products + >= 10 reviews -> skip fast
+    # Existing data must never be seeded again based on product or review counts.
     responses_ok = [
         {"tbl": "warranty_service_tickets"},
         {"ok": 3},
-        {"cnt": 985},
-        {"cnt": 10},
+        {"ready": True},
     ]
     monkeypatch.setattr(app_mod, "fetch_one", lambda sql: responses_ok.pop(0))
     app_mod.ensure_initialized()
     assert calls == {"init": 1, "seed": 1}
+
+
+def test_phase1_upgrade_does_not_reseed(monkeypatch):
+    monkeypatch.setenv("AUTO_INIT_DB","0")
+    import app as main
+    rows=iter([{"tbl":"warranty_service_tickets"},{"ok":3},{"ready":False},
+               {"tbl":"warranty_service_tickets"},{"ok":3},{"ready":True}])
+    actions=[]
+    monkeypatch.setattr(main,"fetch_one",lambda sql:next(rows))
+    monkeypatch.setattr(main,"init_schema",lambda:actions.append("schema"))
+    monkeypatch.setattr(main,"seed_database",lambda:actions.append("seed"))
+    main.ensure_initialized()
+    main.ensure_initialized()
+    assert actions==["schema"]

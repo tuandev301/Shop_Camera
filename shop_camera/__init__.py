@@ -136,6 +136,28 @@ def create_app(config_class: type[Config] = Config, skip_db_init: bool = False) 
             "customer_user": session.get("customer_user"),
         }
 
+    from time import monotonic
+
+    from shop_camera.services.orders import expire_unpaid_orders
+
+    @app.cli.command("expire-orders")
+    def expire_orders_command():
+        print(expire_unpaid_orders())
+
+    next_sweep = 0.0
+
+    @app.before_request
+    def release_expired_orders():
+        nonlocal next_sweep
+        if app.testing or app.config.get("SKIP_DB_POOL") or request.endpoint == "static":
+            return
+        if monotonic() >= next_sweep:
+            next_sweep = monotonic() + 60
+            try:
+                expire_unpaid_orders()
+            except Exception:
+                app.logger.exception("Không thể giải phóng đơn quá hạn")
+
     app.register_blueprint(shop_bp)
     app.register_blueprint(admin_bp)
     app.register_blueprint(api_bp)

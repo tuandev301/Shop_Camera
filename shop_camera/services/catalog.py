@@ -29,6 +29,8 @@ def _parse_json_field(raw: Any, default: Any) -> Any:
 
 
 def _hydrate_product(item: dict[str, Any]) -> dict[str, Any]:
+    if "sellable_stock" in item:
+        item["stock"] = item.pop("sellable_stock")
     item["specs"] = _parse_json_field(item.get("specs"), {})
     item["gifts_json"] = _parse_json_field(item.get("gifts_json"), [])
     item["highlights_json"] = _parse_json_field(item.get("highlights_json"), [])
@@ -146,11 +148,11 @@ def search_products(
         clauses.append("p.video_url <> ''")
 
     if stock_filter == "in_stock":
-        clauses.append("p.stock > 2")
+        clauses.append("p.sellable_stock > 2")
     elif stock_filter == "low_stock":
-        clauses.append("p.stock BETWEEN 1 AND 2")
+        clauses.append("p.sellable_stock BETWEEN 1 AND 2")
     elif stock_filter == "out_of_stock":
-        clauses.append("p.stock = 0")
+        clauses.append("p.sellable_stock = 0")
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
@@ -165,7 +167,7 @@ def search_products(
     count_row = fetch_one(
         f"""
         SELECT COUNT(*) AS total
-        FROM products p
+        FROM products_available p
         JOIN brands b ON b.id = p.brand_id
         JOIN categories c ON c.id = p.category_id
         {where_sql}
@@ -183,7 +185,7 @@ def search_products(
                c.name AS category_name, c.slug AS category_slug,
                COALESCE((SELECT ROUND(AVG(r.rating)::numeric, 1)::float FROM product_reviews r WHERE r.product_id = p.id), 0.0) AS avg_rating,
                COALESCE((SELECT COUNT(*)::int FROM product_reviews r WHERE r.product_id = p.id), 0) AS review_count
-        FROM products p
+        FROM products_available p
         JOIN brands b ON b.id = p.brand_id
         JOIN categories c ON c.id = p.category_id
         {where_sql}
@@ -213,7 +215,7 @@ def get_product_detail(product_id: int) -> dict[str, Any] | None:
         """
         SELECT p.*, b.name AS brand_name, b.slug AS brand_slug,
                c.name AS category_name, c.slug AS category_slug
-        FROM products p
+        FROM products_available p
         JOIN brands b ON b.id = p.brand_id
         JOIN categories c ON c.id = p.category_id
         WHERE p.id = %s
@@ -235,6 +237,8 @@ def get_product_detail(product_id: int) -> dict[str, Any] | None:
         (product_id,),
     )
 
+    for variant in variants:
+        variant["stock"] = min(variant["stock"], product["stock"])
     units = fetch_all(
         """
         SELECT id, serial_number, shutter_count, cosmetic_note, status, created_at
@@ -436,14 +440,14 @@ def get_compatible_products(product: dict[str, Any], limit: int = 4) -> list[dic
     if p_type in ("body", "combo") and mount and mount != "Universal":
         return fetch_all(
             """
-            SELECT p.id, p.name, p.price, p.condition, p.mount_type, p.stock, p.image_filename,
+            SELECT p.id, p.name, p.price, p.condition, p.mount_type, p.sellable_stock AS stock, p.image_filename,
                    p.product_type, p.is_contact_only, b.name AS brand_name, c.slug AS category_slug
-            FROM products p
+            FROM products_available p
             JOIN brands b ON b.id = p.brand_id
             JOIN categories c ON c.id = p.category_id
             WHERE p.is_active = TRUE AND p.id <> %s
               AND ((p.product_type = 'lens' AND p.mount_type = %s) OR p.mount_type = 'Universal')
-            ORDER BY (p.product_type = 'lens') DESC, p.stock DESC
+            ORDER BY (p.product_type = 'lens') DESC, p.sellable_stock DESC
             LIMIT %s
             """,
             (pid, mount, limit),
@@ -452,14 +456,14 @@ def get_compatible_products(product: dict[str, Any], limit: int = 4) -> list[dic
     if p_type == "lens" and mount and mount != "Universal":
         return fetch_all(
             """
-            SELECT p.id, p.name, p.price, p.condition, p.mount_type, p.stock, p.image_filename,
+            SELECT p.id, p.name, p.price, p.condition, p.mount_type, p.sellable_stock AS stock, p.image_filename,
                    p.product_type, p.is_contact_only, b.name AS brand_name, c.slug AS category_slug
-            FROM products p
+            FROM products_available p
             JOIN brands b ON b.id = p.brand_id
             JOIN categories c ON c.id = p.category_id
             WHERE p.is_active = TRUE AND p.id <> %s
               AND p.product_type IN ('body', 'combo') AND p.mount_type = %s
-            ORDER BY p.stock DESC
+            ORDER BY p.sellable_stock DESC
             LIMIT %s
             """,
             (pid, mount, limit),
@@ -483,7 +487,7 @@ def get_compare_products(product_ids: list[int]) -> dict[str, Any]:
     rows = fetch_all(
         """
         SELECT p.*, b.name AS brand_name, c.name AS category_name, c.slug AS category_slug
-        FROM products p
+        FROM products_available p
         JOIN brands b ON b.id = p.brand_id
         JOIN categories c ON c.id = p.category_id
         WHERE p.id = ANY(%s)

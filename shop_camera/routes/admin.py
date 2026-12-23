@@ -442,7 +442,10 @@ def order_confirm_payment(order_id: int):
     """Admin xác nhận thủ công đã nhận tiền chuyển khoản / tiền cọc của đơn hàng."""
     paid_amount_raw = request.form.get("paid_amount")
     payment_ref = (request.form.get("payment_ref") or "").strip()
-    paid_amount = int(paid_amount_raw) if paid_amount_raw and paid_amount_raw.isdigit() else None
+    if not paid_amount_raw or not paid_amount_raw.isdecimal() or len(paid_amount_raw)>10 or not payment_ref:
+        flash("Cần nhập số tiền và mã giao dịch hợp lệ.", "danger")
+        return redirect(url_for("admin.order_detail", order_id=order_id))
+    paid_amount = int(paid_amount_raw)
     admin_obj = session.get("admin_user")
     changed_by = admin_obj.get("username", "admin") if isinstance(admin_obj, dict) else str(admin_obj or "admin")
     try:

@@ -218,10 +218,15 @@ def api_create_order():
     """Tạo đơn hàng mới qua JSON API (atomic transaction)."""
     payload = request.get_json(silent=True) or {}
     items = payload.get("items") or []
-    quantities: dict[int, int] = {}
+    quantities: dict[int | str, int] = {}
     for it in items:
         try:
-            quantities[int(it["product_id"])] = int(it["quantity"])
+            pid = int(it["product_id"])
+            key = f"{pid}:{int(it['variant_id'])}" if it.get("variant_id") is not None else pid
+            qty = int(it["quantity"])
+            if qty <= 0:
+                raise ValueError
+            quantities[key] = quantities.get(key, 0) + qty
         except (KeyError, TypeError, ValueError):
             return jsonify({"error": "Định dạng danh sách items không hợp lệ."}), 400
 
